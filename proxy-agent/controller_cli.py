@@ -19,8 +19,9 @@ import paramiko
 import debug_log
 from ssh_client import KNOWN_HOSTS_PATH, _TrustOnFirstUsePolicy
 
-# "(MD-1) [mynode] #", "(MD-1) *[mynode] #", "(MM) [mm] (config) #", "(host) >"
-PROMPT_RE = re.compile(r"\([^()\r\n]+\)\s*\^?\*?\[[^\]\r\n]*\]\s*(\([^()\r\n]*\)\s*)?[#>]\s*$")
+# "(MD-1) [mynode] #", "(MD-1) *[mynode] #", "(MM) [mm] (config) #", "(host) >", and
+# the bare form managed devices show: "(MD-1) *#" (confirmed on real hardware).
+PROMPT_RE = re.compile(r"\([^()\r\n]+\)\s*\^?\*?\s*(\[[^\]\r\n]*\]\s*)?(\([^()\r\n]*\)\s*)?[#>]\s*$")
 PASSWORD_RE = re.compile(r"[Pp]assword\s*:\s*$")
 CONFIRM_RE = re.compile(r"(\[y/n\]|\(y/n\)|\[y\|n\])\s*:?\s*$", re.IGNORECASE)
 # AOS reports a rejected command with a "% ..." line ("% Invalid input detected at
