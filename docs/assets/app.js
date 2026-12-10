@@ -975,6 +975,16 @@
           params: { session_id: state.aos8SessionId, config_path },
         });
         appendLog("preflightLog", `Status @ ${config_path}${data.controller ? " (controller " + data.controller + ")" : ""}: ${data.cli_output !== undefined ? "\n" + (data.cli_output || "(no output)") : JSON.stringify(data)}`);
+        if (Array.isArray(data.listed)) {
+          // "specific-aps" converts everything on the controller's own list, which
+          // outlives this tool's sessions -- call out anything on it you didn't pick.
+          const mine = new Set(state.aps.filter((ap) => state.selected.has(ap.mac) && (ap.md_config_path || "/md") === config_path).map((ap) => (ap.name || "").trim()));
+          const extra = data.listed.filter((n) => !mine.has(n));
+          const missing = Array.from(mine).filter((n) => n && !data.listed.includes(n));
+          appendLog("preflightLog", extra.length || missing.length || data.active
+            ? `CHECK @ ${config_path}: ${data.active ? "a conversion job is already ACTIVE on this controller. " : ""}${extra.length ? `${extra.length} AP(s) on the controller's conversion list are NOT in your selection and would be converted too: ${extra.join(", ")}. ` : ""}${missing.length ? `${missing.length} selected AP(s) are not on the list yet: ${missing.join(", ")}. ` : ""}Execute will refuse until the list matches your selection — use "Clear pending job" in Step 4, then stage again.`
+            : `CHECK @ ${config_path}: the controller's conversion list matches your selection exactly (${data.listed.length} AP).`);
+        }
       }
     } catch (err) {
       appendLog("preflightLog", `ERROR: ${err.message}`);

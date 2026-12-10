@@ -276,6 +276,14 @@ Before executing a conversion, the Convert & Rollback tab surfaces:
   command and the controller's answer. That account must be able to SSH to the
   managed devices and land in enable mode. `convert_transport` in
   `proxy-agent/endpoints.yaml` switches back to REST.
+- **Execute only runs when the controller's list is exactly your selection** —
+  `ap convert active specific-aps` converts *every AP on the controller's own
+  conversion list*, and that list (and an "Active" job) persists on the controller
+  indefinitely, including names someone staged long ago. Before executing, the proxy
+  reads `show ap convert-status` on each controller and refuses if the list holds any
+  AP you didn't select, is missing one you did, or a job is already Active.
+  "Clear pending job" runs `ap convert cancel` then `ap convert clear-all`; the status
+  button in Step 3 reports the same comparison.
 - **Firmware source without hosting an image** — two delivery methods avoid running
   your own server: **HPE cloud** sends HPE's documented
   `server http common.cloud.hpe.com path ccssvc/ccs-system-firmware-registry/IAP <image>`

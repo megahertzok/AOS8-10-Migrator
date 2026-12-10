@@ -514,7 +514,7 @@ def _controller_host_for_group(session_id, client, group):
     return client.host
 
 
-def _run_convert_cli(client, host, commands, prompt_password=None):
+def _run_convert_cli(client, host, commands, prompt_password=None, best_effort=0):
     """Type `commands` on the controller at `host` and return their outputs; raise
     with the controller's own message if it rejects one."""
     if not client.username or not client.password:
@@ -522,14 +522,48 @@ def _run_convert_cli(client, host, commands, prompt_password=None):
     results = controller_cli.run_commands(
         host, client.username, client.password, commands,
         port=int(endpoints["aos8"].get("controller_ssh_port", 22)), prompt_password=prompt_password,
+        stop_on_error=not best_effort,
     )
-    failed = next((r for r in results if r["error"]), None)
+    # The first `best_effort` commands are allowed to be refused (e.g. cancelling
+    # when nothing is running, ahead of a clear-all).
+    failed = next((r for r in results[best_effort:] if r["error"]), None)
     if failed:
         raise RuntimeError(f"controller {host} rejected `{failed['command']}`: {failed['output'] or failed['error']}")
     return {"controller": host, "commands": results}
 
 
-def _convert_action(action_key, session_id, groups, build_payload, build_commands=None, prompt_password=None):
+def _convert_list_problem(client, host, sent_names):
+    """Why it is NOT safe to run `ap convert active specific-aps` on this controller
+    for exactly `sent_names`, or None if it is.
+
+    "specific-aps" means *every AP on the controller's conversion list*, not the APs
+    this tool was asked about -- and that list persists on the controller, so names
+    staged weeks ago by anyone are still on it. Refuse unless the controller's list
+    is exactly the operator's selection for that controller."""
+    status = _run_convert_cli(client, host, [endpoints["aos8"]["ap_convert_status_command"]])
+    parsed = controller_cli.parse_convert_status(status["commands"][0]["output"])
+    wanted = {str(n).strip() for n in sent_names}
+    listed = set(parsed["listed"])
+    extra, missing = sorted(listed - wanted), sorted(wanted - listed)
+    problems = []
+    if extra:
+        problems.append(
+            f"the controller's conversion list also holds {len(extra)} AP(s) that are NOT in your selection and would be converted too: "
+            + ", ".join(extra)
+        )
+    if missing:
+        problems.append(f"{len(missing)} selected AP(s) are not on the controller's conversion list (stage them first): " + ", ".join(missing))
+    if parsed["active"]:
+        problems.append("a conversion job is already Active on this controller")
+    if not problems:
+        return None
+    return (
+        f"NOT executed on controller {host}: " + "; ".join(problems)
+        + '. Use "Clear pending job" for this controller, stage only your selection again in Step 3, check the status, then execute.'
+    )
+
+
+def _convert_action(action_key, session_id, groups, build_payload, build_commands=None, prompt_password=None, best_effort=0, precheck=None):
     """Run a config-object POST once per (config_path, ap_names) group, since a batch of
     selected APs can legitimately span multiple MDs and each action has to land on the
     AP's own anchor MD, not the Mobility Master.
@@ -577,7 +611,11 @@ def _convert_action(action_key, session_id, groups, build_payload, build_command
                 if build_commands and endpoints["aos8"].get("convert_transport", "ssh") == "ssh":
                     host = _controller_host_for_group(session_id, client, group)
                     entry["controller"] = host
-                    result = _run_convert_cli(client, host, build_commands(sent_names), prompt_password=prompt_password)
+                    if precheck:
+                        problem = precheck(client, host, sent_names)
+                        if problem:
+                            raise RuntimeError(problem)
+                    result = _run_convert_cli(client, host, build_commands(sent_names), prompt_password=prompt_password, best_effort=best_effort)
                 else:
                     result = client.post_path(endpoints["aos8"][action_key], build_payload(sent_names), config_path=config_path)
                     refusal = _controller_refusal(result)
@@ -710,6 +748,7 @@ def convert_execute():
     response = _convert_action(
         "ap_convert_active", body.get("session_id"), groups, build_payload,
         build_commands=lambda ap_names: [active_command], prompt_password=firmware.get("password"),
+        precheck=_convert_list_problem,
     )
     payload = response.get_json() if hasattr(response, "get_json") else None
     if payload and "groups" in payload:
@@ -753,7 +792,9 @@ def convert_clear_all():
     groups = [{"config_path": cp, "ap_names": []} for cp in config_paths]
     return _convert_action(
         "ap_convert_clear_all", body.get("session_id"), groups, lambda ap_names: {},
-        build_commands=lambda ap_names: ["ap convert clear-all"],
+        # A list can't be emptied out from under a job that is still Active, so stop
+        # any job first; that cancel being refused (nothing running) is fine.
+        build_commands=lambda ap_names: ["ap convert cancel", "ap convert clear-all"], best_effort=1,
     )
 
 
@@ -772,7 +813,8 @@ def convert_status():
             # that controller directly rather than the one we're logged in to.
             host = _controller_host_for_group(session_id, client, {"config_path": config_path})
             result = _run_convert_cli(client, host, [command])
-            return jsonify({"controller": host, "cli_output": result["commands"][0]["output"]})
+            output = result["commands"][0]["output"]
+            return jsonify({"controller": host, "cli_output": output, **controller_cli.parse_convert_status(output)})
         data = client.show_command(command, config_path=config_path)
     except Exception as exc:  # noqa: BLE001
         return error_response(exc, 502)
