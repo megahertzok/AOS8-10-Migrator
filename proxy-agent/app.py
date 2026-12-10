@@ -658,6 +658,36 @@ def convert_add():
     return _convert_action(
         "ap_convert_add", body.get("session_id"), groups, lambda ap_names: {"ap_names": ap_names},
         build_commands=lambda ap_names: [f"ap convert add ap-name {_cli_word(name)}" for name in ap_names],
+        precheck=None if body.get("allow_active_job") else _active_job_problem,
+    )
+
+
+def _active_job_problem(client, host, sent_names):
+    """Refuse to stage onto a controller whose conversion job is still Active.
+
+    Observed on real hardware: a job left Active (even one that finished a year
+    earlier) picks up APs added to the list and converts them straight away, with no
+    Execute step. Staging must not reboot hardware by surprise, so the GUI has to
+    ask the operator and resend with allow_active_job to go ahead."""
+    status = _run_convert_cli(client, host, [endpoints["aos8"]["ap_convert_status_command"]])
+    if controller_cli.parse_convert_status(status["commands"][0]["output"])["active"]:
+        return (
+            f"ACTIVE_JOB: a conversion job is already Active on controller {host}. APs added to its list now are likely to start "
+            "converting immediately, without Execute."
+        )
+    return None
+
+
+@app.post("/api/aos8/convert/delete")
+def convert_delete():
+    """Take the selected APs off their controllers' conversion lists
+    (`ap convert delete ap-name <name>`), leaving every other entry alone -- the
+    targeted alternative to the controller-wide clear-all."""
+    body = request.get_json(force=True)
+    groups = _groups_from_body(body)
+    return _convert_action(
+        "ap_convert_delete", body.get("session_id"), groups, lambda ap_names: {"ap_names": ap_names},
+        build_commands=lambda ap_names: [f"ap convert delete ap-name {_cli_word(name)}" for name in ap_names],
     )
 
 

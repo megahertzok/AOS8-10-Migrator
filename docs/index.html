@@ -326,7 +326,9 @@
           <button id="btnConvertAdd">1. Add to conversion list</button>
           <button id="btnConvertPrevalidate">2. Pre-validate (checks licensing &amp; group)</button>
           <button id="btnConvertStatus">Refresh status</button>
+          <button class="secondary" id="btnConvertDelete">Remove selected from conversion list</button>
         </div>
+        <p class="hint">"Remove selected" takes only your selected APs off their controllers' conversion lists (<code>ap convert delete</code>) and leaves every other entry alone. It does not stop an AP that has already started converting.</p>
         <table class="data-table" id="prevalidateTable" hidden>
           <thead><tr><th>AP</th><th>Result</th></tr></thead>
           <tbody id="prevalidateTableBody"></tbody>

@@ -46,7 +46,7 @@
     }
   }
 
-  const CONVERT_ACTION_BUTTONS = ["btnConvertAdd", "btnConvertPrevalidate", "btnConvertExecute", "btnConvertCancel", "btnConvertClearAll"];
+  const CONVERT_ACTION_BUTTONS = ["btnConvertAdd", "btnConvertPrevalidate", "btnConvertDelete", "btnConvertExecute", "btnConvertCancel", "btnConvertClearAll"];
   let convertBusyCount = 0;
   function setConvertBusy(delta, action) {
     convertBusyCount = Math.max(0, convertBusyCount + delta);
@@ -946,8 +946,40 @@
       requireAos8();
       const groups = selectedGroups();
       if (!groups.length) throw new Error("No APs selected — check some in the Inventory tab.");
-      const data = await api("POST", "/api/aos8/convert/add", { body: { session_id: state.aos8SessionId, groups } });
+      let data = await api("POST", "/api/aos8/convert/add", { body: { session_id: state.aos8SessionId, groups } });
+      // A controller with a job still Active converts newly listed APs right away,
+      // so the proxy agent refuses to stage there until you say so explicitly.
+      const blocked = (data.groups || []).filter((g) => (g.error || "").startsWith("ACTIVE_JOB"));
+      if (blocked.length) {
+        logGroupResults("preflightLog", "Add", { groups: (data.groups || []).filter((g) => !blocked.includes(g)) });
+        const count = blocked.reduce((n, g) => n + g.ap_names.length, 0);
+        const go = confirm(
+          `${blocked.length} controller(s) already have a conversion job ACTIVE:\n${blocked.map((g) => "  " + (g.controller || g.config_path)).join("\n")}\n\n` +
+          `Adding ${count} AP(s) to those lists will most likely start converting them IMMEDIATELY — rebooting them into AOS10 — without the Execute step.\n\n` +
+          `OK = add them anyway and let them convert now.\nCancel = don't add (use "Clear pending job" in Step 4 first for a controlled run).`
+        );
+        if (!go) {
+          appendLog("preflightLog", `Not staged on ${blocked.length} controller(s) with an Active job (${count} AP). Nothing was sent to them.`);
+          return;
+        }
+        data = await api("POST", "/api/aos8/convert/add", {
+          body: { session_id: state.aos8SessionId, allow_active_job: true, groups: blocked.map((g) => ({ config_path: g.config_path, ap_names: g.ap_names })) },
+        });
+      }
       logGroupResults("preflightLog", "Add", data);
+    } catch (err) {
+      appendLog("preflightLog", `ERROR: ${err.message}`);
+    }
+  });
+
+  document.getElementById("btnConvertDelete").addEventListener("click", async () => {
+    try {
+      requireAos8();
+      const groups = selectedGroups();
+      if (!groups.length) throw new Error("No APs selected — check some in the Inventory tab.");
+      if (!confirm(`Remove ${state.selected.size} selected AP(s) from their controllers' conversion lists? Other APs on those lists are left alone.`)) return;
+      const data = await api("POST", "/api/aos8/convert/delete", { body: { session_id: state.aos8SessionId, groups } });
+      logGroupResults("preflightLog", "Remove from list", data);
     } catch (err) {
       appendLog("preflightLog", `ERROR: ${err.message}`);
     }
