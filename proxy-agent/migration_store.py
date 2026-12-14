@@ -189,6 +189,18 @@ def upsert_ap(
     conn.close()
 
 
+def normalize_mac(mac):
+    """Canonical aa:bb:cc:dd:ee:ff form for a MAC written any common way (AA-BB-..,
+    aabb.ccdd.eeff, AABBCCDDEEFF), so an imported list matches the rows the
+    controller reports instead of creating a second row for the same AP. Anything
+    that isn't 12 hex digits is returned stripped but otherwise untouched."""
+    text = (mac or "").strip()
+    digits = "".join(ch for ch in text if ch not in ":-. ").lower()
+    if len(digits) == 12 and all(ch in "0123456789abcdef" for ch in digits):
+        return ":".join(digits[i:i + 2] for i in range(0, 12, 2))
+    return text
+
+
 def set_state(mac, state, notes=None):
     upsert_ap(mac, state=state, notes=notes)
 
@@ -203,8 +215,9 @@ def import_rows(rows):
     }
     imported = 0
     errors = []
+    macs = []
     for row in rows:
-        mac = (row.get("mac") or "").strip()
+        mac = normalize_mac(row.get("mac"))
         if not mac:
             errors.append({"row": row, "error": "missing mac"})
             continue
@@ -212,9 +225,12 @@ def import_rows(rows):
         try:
             upsert_ap(mac, **kwargs)
             imported += 1
+            macs.append(mac)
         except ValueError as exc:
             errors.append({"row": row, "error": str(exc)})
-    return {"imported": imported, "errors": errors}
+    # "macs" is the normalized key of every row that landed, so the GUI can scope its
+    # working list to exactly the APs in the file.
+    return {"imported": imported, "errors": errors, "macs": macs}
 
 
 def list_aps(state=None, ap_group=None):

@@ -130,6 +130,7 @@
               <option value="https://app1-apigw.central.arubanetworks.com">US-1</option>
               <option value="https://apigw-prod2.central.arubanetworks.com">US-2</option>
               <option value="https://apigw-uswest4.central.arubanetworks.com">US-WEST-4</option>
+              <option value="https://apigw-uswest5.central.arubanetworks.com">US-WEST-5</option>
               <option value="https://eu-apigw.central.arubanetworks.com">EU-1</option>
               <option value="https://apigw-eucentral2.central.arubanetworks.com">EU-2</option>
               <option value="https://apigw-eucentral3.central.arubanetworks.com">EU-3</option>
@@ -218,7 +219,7 @@
           <div>Topology hasn't been loaded and you haven't checked "standalone controller" on Connect. AP actions will fall back to targeting <code>/md</code> directly &mdash; correct for a standalone controller, <strong>wrong</strong> for a real MM (it won't land on the AP's actual anchor MD). Load topology above, or check "standalone controller" on Connect if that's what this is.</div>
         </div>
         <table class="data-table" id="topologyTable">
-          <thead><tr><th>Name</th><th>IP</th><th>Location (config_path)</th><th>Type</th><th>Status</th><th>Model</th><th>Version</th><th>Firmware</th></tr></thead>
+          <thead><tr><th>Name</th><th>IP</th><th>Location</th><th>config_path</th><th>Type</th><th>Status</th><th>Model</th><th>Version</th><th>Firmware</th></tr></thead>
           <tbody id="topologyTableBody"></tbody>
         </table>
       </div>
@@ -228,11 +229,17 @@
         <div class="toolbar">
           <button id="btnLoadAps">Refresh from controller</button>
           <button class="secondary" id="btnImportCsvTrigger">Import CSV&hellip;</button>
-          <input type="file" id="csvImportInput" accept=".csv" hidden />
+          <input type="file" id="csvImportInput" accept=".csv,.txt" hidden />
           <button class="secondary" id="btnExportApsCsv">Export CSV</button>
         </div>
-        <p class="hint">CSV columns: <code>mac</code> (required, the row key), plus any of <code>name, ap_group, state, notes, md_ip, md_name, md_config_path, serial, central_site_id, ap_ip, model</code> &mdash; all optional. Unknown extra columns are kept for your reference and simply ignored on import.</p>
+        <label class="hint"><input type="checkbox" id="csvImportAsWorkingList" checked /> Use the file as my working list &mdash; show and select <strong>only</strong> the APs in it. Untick to merge the file into the full list instead.</label>
+        <p class="hint">Identify each AP by a <code>mac</code>, <code>name</code> or <code>serial</code> column (headings like "AP Name", "Serial Number" or "MAC Address" are recognised). Optional extra columns: <code>ap_group, state, notes, md_ip, md_name, md_config_path, central_site_id, ap_ip, model</code>; anything else is ignored. A plain list with no header, one MAC, AP name or serial number per line, works too. When you're connected, the listed APs are looked up on the controller straight after the import.</p>
         <div class="status-line" id="csvImportStatus"></div>
+      </div>
+
+      <div class="callout info" id="listScopeBanner" hidden>
+        <span>&#9432;</span>
+        <div><span id="listScopeText"></span> <button class="secondary" id="btnClearListScope">Show all tracked APs</button></div>
       </div>
 
       <div class="toolbar" id="groupFilterBar"></div>
@@ -319,7 +326,9 @@
           <button id="btnConvertAdd">1. Add to conversion list</button>
           <button id="btnConvertPrevalidate">2. Pre-validate (checks licensing &amp; group)</button>
           <button id="btnConvertStatus">Refresh status</button>
+          <button class="secondary" id="btnConvertDelete">Remove selected from conversion list</button>
         </div>
+        <p class="hint">"Remove selected" takes only your selected APs off their controllers' conversion lists (<code>ap convert delete</code>) and leaves every other entry alone. It does not stop an AP that has already started converting.</p>
         <table class="data-table" id="prevalidateTable" hidden>
           <thead><tr><th>AP</th><th>Result</th></tr></thead>
           <tbody id="prevalidateTableBody"></tbody>
@@ -329,10 +338,20 @@
 
       <div class="card">
         <h3>3e. Firmware source</h3>
-        <p class="hint">Where the AOS10 image comes from during conversion. Local flash or a TFTP/FTP/SCP server you control are the most common choices for a tightly-managed network; HTTP(S) also works.</p>
+        <p class="hint">Where the AOS10 image comes from during conversion. Local flash or a TFTP/FTP/SCP server you control are the most common choices for a tightly-managed network; HTTP(S) also works. If you'd rather not host the image yourself, pick <strong>HPE cloud</strong> (downloads from HPE's firmware registry; you only type the image filename) or <strong>Activate</strong> (no image details at all).</p>
+        <div class="callout warning" id="fwActivateNote" hidden>
+          <span>&#9888;</span>
+          <div>Sends <code>ap convert active specific-aps activate</code>: the image is chosen and downloaded through Aruba Activate, so there is nothing to host or name. HPE's migration guide says this option is available but <strong>not currently recommended</strong>; the "HPE cloud" method is the one it documents. Try it on one AP first.</div>
+        </div>
+        <div class="callout info" id="fwHpeCloudNote" hidden>
+          <span>&#9432;</span>
+          <div>Sends <code>ap convert active specific-aps server http common.cloud.hpe.com path ccssvc/ccs-system-firmware-registry/IAP &lt;image&gt;</code>. You still enter the exact AOS10 image filename for your AP models (semicolon-separated for more than one model), but nothing has to be downloaded or hosted. <code>common.cloud.hpe.com</code> must be reachable on TCP 80.</div>
+        </div>
         <div class="grid-3">
           <label>Delivery method <span class="required-mark">*</span>
             <select id="fwServerType" required>
+              <option value="hpe-cloud">HPE cloud (image downloaded from HPE)</option>
+              <option value="activate">Activate (no image to supply)</option>
               <option value="local-flash">local-flash (image already on controller)</option>
               <option value="tftp" selected>tftp</option>
               <option value="ftp">ftp</option>
@@ -341,7 +360,7 @@
               <option value="https">https</option>
             </select>
           </label>
-          <label>Server host <span class="required-mark" id="fwHostRequired">*</span> <span class="hint-inline">(not used for local-flash)</span>
+          <label>Server host <span class="required-mark" id="fwHostRequired">*</span> <span class="hint-inline">(not used for local-flash or Activate)</span>
             <input type="text" id="fwHost" placeholder="e.g. 10.1.1.10" />
           </label>
           <label>Port <span class="hint-inline">(optional)</span>
@@ -350,7 +369,7 @@
           <label>Path <span class="hint-inline">(http/https only, optional)</span>
             <input type="text" id="fwPath" placeholder="e.g. /firmware" />
           </label>
-          <label>Image filename(s) <span class="required-mark">*</span>
+          <label>Image filename(s) <span class="required-mark" id="fwFilenameRequired">*</span>
             <input type="text" id="fwFilename" placeholder="firmware1;firmware2 or image.tar" required />
             <span class="field-hint">Semicolon-separate multiple AP-model images, or point to a single .tar containing them all.</span>
           </label>

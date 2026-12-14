@@ -17,6 +17,7 @@ from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 import ap_lock
+import controller_cli
 import debug_log
 import firmware_check
 import migration_store as store
@@ -330,8 +331,80 @@ def aos8_topology_view():
                 "firmware_ok": _meets_min_firmware(_first(row, "Version", "Firmware Version", "Software Version")),
             }
         )
+    _attach_config_paths(client, switches)
     aos8_topology[session_id] = switches
     return jsonify({"raw": data, "switches": switches})
+
+
+def _find_rows_with_key(data, key):
+    """First list of dicts, anywhere in a showcommand response, whose rows have `key`."""
+    if isinstance(data, dict):
+        for value in data.values():
+            found = _find_rows_with_key(value, key)
+            if found:
+                return found
+    elif isinstance(data, list) and data and isinstance(data[0], dict):
+        if any(str(k).lower() == key.lower() for k in data[0]):
+            return data
+    return []
+
+
+def _attach_config_paths(client, switches):
+    """Work out each controller's hierarchy node (its REST config_path) and store it
+    as switch["config_path"].
+
+    `show switches` does NOT contain it: its "Location" column is the device's
+    free-text syslocation (factory default "Building1.floor1"), which earlier versions
+    of this tool wrongly sent as config_path. The node paths come from
+    `show configuration node-hierarchy`, whose Device rows look like
+    "/md/<group>/<device-mac>  Device  <hostname>" -- matched here by hostname.
+    The controller we're logged into (type master/standalone) is its own "/mm/mynode".
+    UNVERIFIED JSON key names for this showcommand; anything unmatched is left
+    without a config_path and falls back to "/md" as before."""
+    try:
+        data = client.show_command(endpoints["aos8"].get("show_node_hierarchy_command", "show configuration node-hierarchy"), config_path="/mm")
+        nodes = _find_rows_with_key(data, "Config Node")
+    except Exception as exc:  # noqa: BLE001
+        debug_log.event("Topology", f"Couldn't read the configuration node hierarchy: {exc}", level="warning")
+        nodes = []
+    by_name = {}
+    for node in nodes:
+        if str(_first(node, "Type", default="")).strip().lower() == "device":
+            by_name[str(_first(node, "Name", default="")).strip().lower()] = _first(node, "Config Node")
+    for switch in switches:
+        name = str(switch.get("name") or "").strip().lower()
+        kind = str(switch.get("type") or "").strip().lower()
+        if name and by_name.get(name):
+            switch["config_path"] = by_name[name]
+        elif kind in ("master", "standalone"):
+            switch["config_path"] = "/mm/mynode"
+        else:
+            switch["config_path"] = None
+            debug_log.event(
+                "Topology", f"No configuration node found for controller {switch.get('name') or switch.get('ip')}; AP actions for it will target /md", level="warning"
+            )
+
+
+def _controller_refusal(result):
+    """AOS8 answers HTTP 200 even when it refuses a command, reporting the failure
+    inside the body as {"_global_result": {"status": <non-zero>, "status_str": ...}}
+    (and/or a per-object "_result"). Return that message, or None on success."""
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("_global_result", "_result") and isinstance(value, dict):
+                    if str(value.get("status", 0)) not in ("0", "None"):
+                        found.append(str(value.get("status_str") or f"status {value.get('status')}"))
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(result)
+    return "; ".join(dict.fromkeys(found)) or None
 
 
 def _md_config_path_for_ip(session_id, switch_ip):
@@ -340,14 +413,27 @@ def _md_config_path_for_ip(session_id, switch_ip):
     Falls back to "/md" if topology hasn't been fetched yet or the IP isn't found --
     call GET /api/aos8/topology first for accurate per-MD targeting."""
     for switch in aos8_topology.get(session_id, []):
-        if switch.get("ip") == switch_ip and switch.get("location"):
-            return switch["location"], switch.get("name")
+        if switch.get("ip") == switch_ip:
+            return switch.get("config_path") or "/md", switch.get("name")
     return "/md", None
 
 
-@app.get("/api/aos8/aps")
+@app.route("/api/aos8/aps", methods=["GET", "POST"])
 def aos8_aps():
+    """GET loads every AP the controller reports into the tracking store. POST does
+    the same but takes a JSON body of {"only_macs": [...], "only_names": [...],
+    "only_serials": [...]} (an AP matching any one of them is on the list) and
+    then only touches APs on that list -- used when the GUI's working list is an
+    imported file, so refreshing from the controller fills in details for those APs
+    without pulling the rest of the controller's AP database into the migration."""
     session_id = request.args.get("session_id")
+    only_macs = only_names = only_serials = None
+    if request.method == "POST":
+        body = request.get_json(force=True, silent=True) or {}
+        if any(key in body for key in ("only_macs", "only_names", "only_serials")):
+            only_macs = {store.normalize_mac(m) for m in body.get("only_macs") or []}
+            only_names = {str(n).strip().lower() for n in body.get("only_names") or []}
+            only_serials = {str(n).strip().lower() for n in body.get("only_serials") or []}
     try:
         client = _aos8_client(session_id)
     except KeyError as exc:
@@ -367,16 +453,26 @@ def aos8_aps():
         if not mac:
             skipped_no_mac += 1
             continue
+        mac = store.normalize_mac(mac) if only_macs is not None else mac
+        ap_name = _first(row, "Name", "AP Name")
+        ap_serial = _first(row, "AP Serial #", "Serial #", "Serial", "Serial Number")
+        if (
+            only_macs is not None
+            and mac not in only_macs
+            and str(ap_name or "").strip().lower() not in only_names
+            and str(ap_serial or "").strip().lower() not in only_serials
+        ):
+            continue
         switch_ip = _first(row, "Switch IP", "Switch IP Address", "Switch IP Addr")
         md_config_path, md_name = _md_config_path_for_ip(session_id, switch_ip) if switch_ip else ("/md", None)
         store.upsert_ap(
             mac,
-            name=_first(row, "Name", "AP Name"),
+            name=ap_name,
             ap_group=_first(row, "Group", "AP Group", "Group Name"),
             md_ip=switch_ip,
             md_name=md_name,
             md_config_path=md_config_path,
-            serial=_first(row, "AP Serial #", "Serial #", "Serial", "Serial Number"),
+            serial=ap_serial,
             # The AP's OWN management IP -- distinct from switch_ip (its anchor MD's IP).
             # This is what rollback SSHes into. Note it can go stale: once an AP converts
             # to AOS10 it gets a new DHCP lease, so this pre-migration value may no longer
@@ -402,7 +498,72 @@ def aos8_aps():
     return jsonify({"raw": data, "tracked": _annotate_model_support(store.list_aps())})
 
 
-def _convert_action(action_key, session_id, groups, build_payload):
+def _controller_host_for_group(session_id, client, group):
+    """IP of the controller a convert group's commands must be typed on: the one
+    whose hierarchy node is the group's config_path, else the tracked anchor
+    controller of the group's first AP, else the controller we're connected to
+    (a standalone controller terminates its own APs)."""
+    config_path = group.get("config_path")
+    for switch in aos8_topology.get(session_id, []):
+        if switch.get("ip") and switch.get("config_path") and switch.get("config_path") == config_path:
+            return switch["ip"]
+    for mac in group.get("ap_names", []):
+        md_ip = (store.get_ap(mac) or {}).get("md_ip")
+        if md_ip:
+            return md_ip
+    return client.host
+
+
+def _run_convert_cli(client, host, commands, prompt_password=None, best_effort=0):
+    """Type `commands` on the controller at `host` and return their outputs; raise
+    with the controller's own message if it rejects one."""
+    if not client.username or not client.password:
+        raise RuntimeError("no controller login is held for this session -- disconnect and connect to the AOS8 controller again")
+    results = controller_cli.run_commands(
+        host, client.username, client.password, commands,
+        port=int(endpoints["aos8"].get("controller_ssh_port", 22)), prompt_password=prompt_password,
+        stop_on_error=not best_effort,
+    )
+    # The first `best_effort` commands are allowed to be refused (e.g. cancelling
+    # when nothing is running, ahead of a clear-all).
+    failed = next((r for r in results[best_effort:] if r["error"]), None)
+    if failed:
+        raise RuntimeError(f"controller {host} rejected `{failed['command']}`: {failed['output'] or failed['error']}")
+    return {"controller": host, "commands": results}
+
+
+def _convert_list_problem(client, host, sent_names):
+    """Why it is NOT safe to run `ap convert active specific-aps` on this controller
+    for exactly `sent_names`, or None if it is.
+
+    "specific-aps" means *every AP on the controller's conversion list*, not the APs
+    this tool was asked about -- and that list persists on the controller, so names
+    staged weeks ago by anyone are still on it. Refuse unless the controller's list
+    is exactly the operator's selection for that controller."""
+    status = _run_convert_cli(client, host, [endpoints["aos8"]["ap_convert_status_command"]])
+    parsed = controller_cli.parse_convert_status(status["commands"][0]["output"])
+    wanted = {str(n).strip() for n in sent_names}
+    listed = set(parsed["listed"])
+    extra, missing = sorted(listed - wanted), sorted(wanted - listed)
+    problems = []
+    if extra:
+        problems.append(
+            f"the controller's conversion list also holds {len(extra)} AP(s) that are NOT in your selection and would be converted too: "
+            + ", ".join(extra)
+        )
+    if missing:
+        problems.append(f"{len(missing)} selected AP(s) are not on the controller's conversion list (stage them first): " + ", ".join(missing))
+    if parsed["active"]:
+        problems.append("a conversion job is already Active on this controller")
+    if not problems:
+        return None
+    return (
+        f"NOT executed on controller {host}: " + "; ".join(problems)
+        + '. Use "Clear pending job" for this controller, stage only your selection again in Step 3, check the status, then execute.'
+    )
+
+
+def _convert_action(action_key, session_id, groups, build_payload, build_commands=None, prompt_password=None, best_effort=0, precheck=None):
     """Run a config-object POST once per (config_path, ap_names) group, since a batch of
     selected APs can legitimately span multiple MDs and each action has to land on the
     AP's own anchor MD, not the Mobility Master.
@@ -431,15 +592,47 @@ def _convert_action(action_key, session_id, groups, build_payload):
         for group in groups:
             config_path = group.get("config_path") or "/md"
             ap_names = group.get("ap_names", [])
-            try:
-                result = client.post_path(endpoints["aos8"][action_key], build_payload(ap_names), config_path=config_path)
-                results.append({"config_path": config_path, "ap_names": ap_names, "result": result})
+            # The GUI identifies APs by MAC (the tracking store's row key), but the
+            # controller's `ap convert add ap-name <name>` takes the AP's NAME, so
+            # translate here. An AP with no tracked name is sent as its MAC and
+            # flagged -- refresh the inventory from the controller to pick its name up.
+            sent_names, no_name = [], []
+            for mac in ap_names:
+                name = ((store.get_ap(mac) or {}).get("name") or "").strip()
+                sent_names.append(name or mac)
+                if not name:
+                    no_name.append(mac)
+            if no_name:
                 debug_log.event(
-                    "Convert", f"{action_key} @ {config_path} succeeded for {len(ap_names)} AP(s): {ap_names}", level="success"
+                    "Convert", f"{action_key} @ {config_path}: no AP name tracked for {no_name}, sending the MAC instead", level="warning"
+                )
+            entry = {"config_path": config_path, "ap_names": ap_names, "sent_ap_names": sent_names}
+            try:
+                if build_commands and endpoints["aos8"].get("convert_transport", "ssh") == "ssh":
+                    host = _controller_host_for_group(session_id, client, group)
+                    entry["controller"] = host
+                    if precheck:
+                        problem = precheck(client, host, sent_names)
+                        if problem:
+                            raise RuntimeError(problem)
+                    result = _run_convert_cli(client, host, build_commands(sent_names), prompt_password=prompt_password, best_effort=best_effort)
+                else:
+                    result = client.post_path(endpoints["aos8"][action_key], build_payload(sent_names), config_path=config_path)
+                    refusal = _controller_refusal(result)
+                    if refusal:
+                        raise RuntimeError(f"controller refused the command: {refusal}")
+                results.append({**entry, "result": result})
+                debug_log.event(
+                    "Convert", f"{action_key} @ {config_path} succeeded for {len(sent_names)} AP(s): {sent_names}", level="success"
                 )
             except Exception as exc:  # noqa: BLE001
-                results.append({"config_path": config_path, "ap_names": ap_names, "error": str(exc)})
-                debug_log.event("Convert", f"{action_key} @ {config_path} FAILED for {ap_names}: {exc}", level="error")
+                results.append({**entry, "error": str(exc)})
+                # The callers mark APs pre_validated/converting before the call runs;
+                # don't leave them looking in-flight when the controller said no.
+                if action_key in ("ap_convert_prevalidate", "ap_convert_active"):
+                    for mac in ap_names:
+                        store.set_state(mac, "failed", notes=f"{action_key}: {exc}"[:300])
+                debug_log.event("Convert", f"{action_key} @ {config_path} FAILED for {sent_names}: {exc}", level="error")
         return jsonify({"groups": results})
     finally:
         lock.__exit__(None, None, None)
@@ -462,7 +655,40 @@ def convert_add():
     for group in groups:
         for mac in group.get("ap_names", []):
             store.upsert_ap(mac, state="discovered", md_config_path=group.get("config_path"))
-    return _convert_action("ap_convert_add", body.get("session_id"), groups, lambda ap_names: {"ap_names": ap_names})
+    return _convert_action(
+        "ap_convert_add", body.get("session_id"), groups, lambda ap_names: {"ap_names": ap_names},
+        build_commands=lambda ap_names: [f"ap convert add ap-name {_cli_word(name)}" for name in ap_names],
+        precheck=None if body.get("allow_active_job") else _active_job_problem,
+    )
+
+
+def _active_job_problem(client, host, sent_names):
+    """Refuse to stage onto a controller whose conversion job is still Active.
+
+    Observed on real hardware: a job left Active (even one that finished a year
+    earlier) picks up APs added to the list and converts them straight away, with no
+    Execute step. Staging must not reboot hardware by surprise, so the GUI has to
+    ask the operator and resend with allow_active_job to go ahead."""
+    status = _run_convert_cli(client, host, [endpoints["aos8"]["ap_convert_status_command"]])
+    if controller_cli.parse_convert_status(status["commands"][0]["output"])["active"]:
+        return (
+            f"ACTIVE_JOB: a conversion job is already Active on controller {host}. APs added to its list now are likely to start "
+            "converting immediately, without Execute."
+        )
+    return None
+
+
+@app.post("/api/aos8/convert/delete")
+def convert_delete():
+    """Take the selected APs off their controllers' conversion lists
+    (`ap convert delete ap-name <name>`), leaving every other entry alone -- the
+    targeted alternative to the controller-wide clear-all."""
+    body = request.get_json(force=True)
+    groups = _groups_from_body(body)
+    return _convert_action(
+        "ap_convert_delete", body.get("session_id"), groups, lambda ap_names: {"ap_names": ap_names},
+        build_commands=lambda ap_names: [f"ap convert delete ap-name {_cli_word(name)}" for name in ap_names],
+    )
 
 
 @app.post("/api/aos8/convert/prevalidate")
@@ -472,7 +698,43 @@ def convert_prevalidate():
     for group in groups:
         for mac in group.get("ap_names", []):
             store.set_state(mac, "pre_validated")
-    return _convert_action("ap_convert_prevalidate", body.get("session_id"), groups, lambda ap_names: {})
+    return _convert_action(
+        "ap_convert_prevalidate", body.get("session_id"), groups, lambda ap_names: {},
+        build_commands=lambda ap_names: ["ap convert pre-validate specific-aps"],
+    )
+
+
+def _cli_word(value):
+    """One CLI argument: refuse anything that could break out of the command line,
+    and quote it if it contains a space (AOS accepts "double quoted" arguments)."""
+    text = str(value if value is not None else "").strip()
+    if not text or any(ch in text for ch in '\r\n"?') or any(ord(ch) < 32 for ch in text):
+        raise RuntimeError(f"value {text!r} can't be used in a controller command")
+    return f'"{text}"' if " " in text else text
+
+
+def _convert_active_command(firmware):
+    """The documented `ap convert active specific-aps ...` line for a firmware source.
+
+    activate / local-flash / server http are confirmed against HPE's CLI reference and
+    migration guide. The tftp, ftp and scp argument orders are UNVERIFIED best guesses
+    (the guide only says the scp form takes a username, host and image filename)."""
+    base = "ap convert active specific-aps"
+    kind = (firmware.get("server_type") or "").lower()
+    if kind == "activate":
+        return f"{base} activate"
+    image = _cli_word(firmware.get("filename"))
+    if kind == "local-flash":
+        return f"{base} local-flash {image}"
+    host = _cli_word(firmware.get("host"))
+    if kind in ("http", "https"):
+        path = (firmware.get("path") or "").strip().strip("/")
+        return f"{base} server {kind} {host}" + (f" path {_cli_word(path)}" if path else "") + f" {image}"
+    if kind in ("tftp", "ftp"):
+        return f"{base} server {kind} {host} {image}"
+    if kind == "scp":
+        return f"{base} server scp {_cli_word(firmware.get('username'))} {host} {image}"
+    raise RuntimeError(f"unknown firmware delivery method {kind!r}")
 
 
 @app.post("/api/aos8/convert/execute")
@@ -483,11 +745,15 @@ def convert_execute():
     body = request.get_json(force=True)
     groups = _groups_from_body(body)
     firmware = body.get("firmware", {})
-    for group in groups:
-        for mac in group.get("ap_names", []):
-            store.set_state(mac, "converting")
 
     def build_payload(ap_names):
+        if firmware.get("server_type") == "activate":
+            # `ap convert active specific-aps activate` -- the AP image is chosen and
+            # fetched through Aruba Activate, so there is no filename or server to
+            # send. HPE's migration guide calls this option "available but not
+            # currently recommended"; the AOS8 CLI reference lists it without comment.
+            # UNVERIFIED REST field name, like the rest of this payload.
+            return {"ap_names": ap_names, "mode": "specific-aps", "activate": True}
         payload = {"ap_names": ap_names, "mode": "specific-aps", "filename": firmware.get("filename")}
         if firmware.get("server_type") == "local-flash":
             payload["local_flash"] = firmware.get("filename")
@@ -502,7 +768,18 @@ def convert_execute():
             }
         return payload
 
-    response = _convert_action("ap_convert_active", body.get("session_id"), groups, build_payload)
+    try:
+        active_command = _convert_active_command(firmware)
+    except RuntimeError as exc:
+        return error_response(exc)
+    for group in groups:
+        for mac in group.get("ap_names", []):
+            store.set_state(mac, "converting")
+    response = _convert_action(
+        "ap_convert_active", body.get("session_id"), groups, build_payload,
+        build_commands=lambda ap_names: [active_command], prompt_password=firmware.get("password"),
+        precheck=_convert_list_problem,
+    )
     payload = response.get_json() if hasattr(response, "get_json") else None
     if payload and "groups" in payload:
         total_aps = sum(len(g.get("ap_names", [])) for g in payload["groups"])
@@ -523,7 +800,10 @@ def convert_cancel():
     for group in groups:
         for mac in group.get("ap_names", []):
             store.set_state(mac, "rolled_back", notes="Cancelled in-flight conversion")
-    return _convert_action("ap_convert_cancel", body.get("session_id"), groups, lambda ap_names: {})
+    return _convert_action(
+        "ap_convert_cancel", body.get("session_id"), groups, lambda ap_names: {},
+        build_commands=lambda ap_names: ["ap convert cancel"],
+    )
 
 
 @app.post("/api/aos8/convert/clear-all")
@@ -540,7 +820,12 @@ def convert_clear_all():
     body = request.get_json(force=True)
     config_paths = body.get("config_paths") or ["/md"]
     groups = [{"config_path": cp, "ap_names": []} for cp in config_paths]
-    return _convert_action("ap_convert_clear_all", body.get("session_id"), groups, lambda ap_names: {})
+    return _convert_action(
+        "ap_convert_clear_all", body.get("session_id"), groups, lambda ap_names: {},
+        # A list can't be emptied out from under a job that is still Active, so stop
+        # any job first; that cancel being refused (nothing running) is fine.
+        build_commands=lambda ap_names: ["ap convert cancel", "ap convert clear-all"], best_effort=1,
+    )
 
 
 @app.get("/api/aos8/convert/status")
@@ -551,8 +836,16 @@ def convert_status():
     except KeyError as exc:
         return error_response(exc, 401)
     config_path = request.args.get("config_path", "/md")
+    command = endpoints["aos8"]["ap_convert_status_command"]
     try:
-        data = client.show_command(endpoints["aos8"]["ap_convert_status_command"], config_path=config_path)
+        if endpoints["aos8"].get("convert_transport", "ssh") == "ssh":
+            # Conversion state lives on the controller the APs terminate on, so ask
+            # that controller directly rather than the one we're logged in to.
+            host = _controller_host_for_group(session_id, client, {"config_path": config_path})
+            result = _run_convert_cli(client, host, [command])
+            output = result["commands"][0]["output"]
+            return jsonify({"controller": host, "cli_output": output, **controller_cli.parse_convert_status(output)})
+        data = client.show_command(command, config_path=config_path)
     except Exception as exc:  # noqa: BLE001
         return error_response(exc, 502)
     return jsonify(data)
@@ -648,6 +941,16 @@ def aos8_firmware_check():
                 }
             )
         return jsonify({"reachable": False, "error": f"None of the candidate storage commands worked: {'; '.join(errors)}"})
+
+    if server_type == "activate":
+        # Nothing to probe on a server of yours: the image comes through Activate, so
+        # the useful signal is whether Activate itself is reachable from here.
+        result = firmware_check.check_http("device.arubanetworks.com", use_https=True)
+        result["detail"] = (
+            "device.arubanetworks.com (Activate), checked from the proxy agent's network -- "
+            + str(result.get("detail") or result.get("error") or "")
+        )
+        return jsonify(result)
 
     result = firmware_check.check_firmware_source(
         server_type,

@@ -6,6 +6,10 @@
     aos8SessionId: null,
     centralSessionId: null,
     aps: [], // tracked AP rows from /api/aos8/aps, /api/tracking, or a CSV import
+    // When set, the AP inventory is limited to the APs in an imported file:
+    // { macs: Set, names: Set (lowercased, for rows that had no mac), filename }.
+    // null means "show every AP in the tracking store".
+    listScope: null,
     selected: new Set(),
     unassignedSelected: new Set(),
     unassignedRows: [],
@@ -21,16 +25,50 @@
     if (params) {
       Object.entries(params).forEach(([k, v]) => v !== undefined && v !== "" && url.searchParams.set(k, v));
     }
-    const resp = await fetch(url.toString(), {
-      method,
-      headers: body ? { "Content-Type": "application/json" } : undefined,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.error || `Request failed (${resp.status})`);
+    // Convert actions log in to each controller over SSH and type one command per
+    // AP, which can take a minute for a large batch. Lock the action buttons and say
+    // so while one runs -- a second click would only hit the per-AP lock.
+    const isConvertAction = method === "POST" && path.startsWith("/api/aos8/convert/");
+    if (isConvertAction) setConvertBusy(+1, path.split("/").pop());
+    try {
+      const resp = await fetch(url.toString(), {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.error || `Request failed (${resp.status})`);
+      }
+      return data;
+    } finally {
+      if (isConvertAction) setConvertBusy(-1);
     }
-    return data;
+  }
+
+  const CONVERT_ACTION_BUTTONS = ["btnConvertAdd", "btnConvertPrevalidate", "btnConvertDelete", "btnConvertExecute", "btnConvertCancel", "btnConvertClearAll"];
+  let convertBusyCount = 0;
+  function setConvertBusy(delta, action) {
+    convertBusyCount = Math.max(0, convertBusyCount + delta);
+    const busy = convertBusyCount > 0;
+    if (delta > 0) {
+      ["preflightLog", "convertLog"].forEach((id) => appendLog(id, `Running "${action}" on the controller(s) over SSH — this can take a minute for a large batch. Wait for the result below…`));
+    }
+    CONVERT_ACTION_BUTTONS.forEach((id) => {
+      const btn = document.getElementById(id);
+      if (!btn) return;
+      if (busy) {
+        if (!btn.dataset.busyLabel) { btn.dataset.busyLabel = btn.textContent; btn.dataset.wasDisabled = btn.disabled ? "1" : ""; }
+        btn.disabled = true;
+        btn.textContent = "Working…";
+      } else if (btn.dataset.busyLabel) {
+        btn.textContent = btn.dataset.busyLabel;
+        btn.disabled = btn.dataset.wasDisabled === "1";
+        delete btn.dataset.busyLabel;
+      }
+    });
+    // The Execute button's enabled state also depends on the country-code tick box.
+    if (!busy) document.getElementById("btnConvertExecute").disabled = !document.getElementById("ackCountryCode").checked;
   }
 
   function setStatus(elId, text, kind) {
@@ -445,19 +483,23 @@
     }
   });
 
+  async function loadTopology() {
+    requireAos8();
+    const data = await api("GET", "/api/aos8/topology", { params: { session_id: state.aos8SessionId } });
+    state.topology = data.switches || [];
+    const tbody = document.getElementById("topologyTableBody");
+    tbody.innerHTML = "";
+    state.topology.forEach((sw) => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>${sw.name || ""}</td><td>${sw.ip || ""}</td><td>${sw.location || ""}</td><td>${sw.config_path || "<span class='status-line error'>not found — uses /md</span>"}</td><td>${sw.type || ""}</td><td>${sw.status || ""}</td><td>${sw.model || ""}</td><td>${sw.version || ""}</td><td>${firmwareBadge(sw.firmware_ok)}</td>`;
+      tbody.appendChild(tr);
+    });
+    syncTopologyWarning();
+  }
+
   document.getElementById("btnLoadTopology").addEventListener("click", async () => {
     try {
-      requireAos8();
-      const data = await api("GET", "/api/aos8/topology", { params: { session_id: state.aos8SessionId } });
-      state.topology = data.switches || [];
-      const tbody = document.getElementById("topologyTableBody");
-      tbody.innerHTML = "";
-      state.topology.forEach((sw) => {
-        const tr = document.createElement("tr");
-        tr.innerHTML = `<td>${sw.name || ""}</td><td>${sw.ip || ""}</td><td>${sw.location || ""}</td><td>${sw.type || ""}</td><td>${sw.status || ""}</td><td>${sw.model || ""}</td><td>${sw.version || ""}</td><td>${firmwareBadge(sw.firmware_ok)}</td>`;
-        tbody.appendChild(tr);
-      });
-      syncTopologyWarning();
+      await loadTopology();
     } catch (err) {
       alert(err.message);
     }
@@ -519,6 +561,148 @@
     });
   }
 
+  // ---------------------------------------------------- imported working list
+
+  function normalizeMac(mac) {
+    const text = String(mac || "").trim();
+    const digits = text.replace(/[:\-. ]/g, "").toLowerCase();
+    return /^[0-9a-f]{12}$/.test(digits) ? digits.match(/.{2}/g).join(":") : text;
+  }
+
+  const lower = (v) => String(v || "").trim().toLowerCase();
+
+  function inListScope(ap) {
+    const scope = state.listScope;
+    if (!scope) return true;
+    return scope.macs.has(normalizeMac(ap.mac)) || scope.names.has(lower(ap.name)) || scope.serials.has(lower(ap.serial));
+  }
+
+  /** Lines of the imported file that don't match any AP in the table yet. Entries
+   * given only by name or serial stay here until the controller has been asked
+   * about them -- and for good if the controller doesn't know them either. */
+  function unresolvedListEntries() {
+    if (!state.listScope) return [];
+    const macs = new Set(state.aps.map((ap) => normalizeMac(ap.mac)));
+    const names = new Set(state.aps.map((ap) => lower(ap.name)));
+    const serials = new Set(state.aps.map((ap) => lower(ap.serial)));
+    return state.listScope.entries
+      .filter((e) => !((e.mac && macs.has(e.mac)) || (e.name && names.has(e.name)) || (e.serial && serials.has(e.serial))))
+      .map((e) => e.label);
+  }
+
+  /** APs in the working list the controller hasn't supplied details for -- without
+   * a name the controller can't be told which AP to convert, and without an anchor
+   * controller path the action lands on the wrong device. */
+  function listApsMissingControllerDetails() {
+    return state.aps.filter((ap) => !ap.name || !ap.md_ip);
+  }
+
+  /** Single place state.aps gets replaced. With an imported working list active,
+   * everything outside that list is dropped from the table AND from the selection,
+   * so pre-flight / convert / site assignment can't touch an AP that wasn't in the file. */
+  function setApList(rows) {
+    state.aps = (rows || []).filter(inListScope);
+    if (state.listScope) {
+      const visible = new Set(state.aps.map((ap) => ap.mac));
+      state.selected.forEach((mac) => { if (!visible.has(mac)) state.selected.delete(mac); });
+    }
+    renderApTable();
+    updateSelectedCount();
+    renderListScopeBanner();
+    markStepDone("inventory", state.aps.length > 0);
+  }
+
+  function renderListScopeBanner() {
+    const banner = document.getElementById("listScopeBanner");
+    const scope = state.listScope;
+    banner.hidden = !scope;
+    if (!scope) return;
+    const missing = unresolvedListEntries();
+    const noDetails = listApsMissingControllerDetails();
+    let text = `Working list: ${state.aps.length} AP(s) from ${scope.filename}. Every other AP is hidden and can't be selected or converted.`;
+    if (missing.length) {
+      text += ` ${missing.length} entr${missing.length === 1 ? "y" : "ies"} from the file ${scope.lookedUp ? "not found on the controller" : "not looked up yet — connect and use \"Refresh from controller\""}: ${missing.slice(0, 10).join(", ")}${missing.length > 10 ? ", …" : ""}.`;
+    }
+    if (noDetails.length) {
+      text += ` ${noDetails.length} AP(s) have no name or controller from the controller's AP database${scope.lookedUp ? " — the controller didn't report them" : " yet"}, so they can't be converted: ${noDetails.slice(0, 10).map((ap) => ap.name || ap.mac).join(", ")}${noDetails.length > 10 ? ", …" : ""}.`;
+    }
+    document.getElementById("listScopeText").textContent = text;
+  }
+
+  document.getElementById("btnClearListScope").addEventListener("click", async () => {
+    state.listScope = null;
+    try {
+      setApList(await api("GET", "/api/tracking", {}));
+      setStatus("csvImportStatus", "Showing every tracked AP again. Your selection was kept.", "");
+    } catch (err) {
+      renderListScopeBanner();
+      setStatus("csvImportStatus", `Couldn't reload the full list: ${err.message}`, "error");
+    }
+  });
+
+  // Column headings people actually use, mapped to this tool's field names. Compared
+  // with case, spaces and punctuation removed ("AP Name", "ap_name", "Serial #" ...).
+  const HEADER_ALIASES = {
+    mac: "mac", macaddress: "mac", wiredmac: "mac", wiredmacaddress: "mac", apmac: "mac", apwiredmacaddress: "mac", ethernetmac: "mac",
+    name: "name", apname: "name", hostname: "name", devicename: "name", ap: "name",
+    serial: "serial", serialnumber: "serial", apserial: "serial", apserialnumber: "serial", serialno: "serial", sn: "serial",
+    group: "ap_group", apgroup: "ap_group",
+  };
+  const fieldForHeader = (h) => HEADER_ALIASES[h.toLowerCase().replace(/[^a-z0-9]/g, "")] || h.trim().toLowerCase();
+  const MAC_RE = /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/;
+
+  /** Accepts a real CSV (header row with a MAC, AP name and/or serial number column)
+   * or a bare one-per-line list of MACs / AP names / serial numbers with no header. */
+  function parseApListFile(text) {
+    const lines = parseCSV(text.replace(/^\uFEFF/, ""));
+    const headerKeys = lines.length ? Object.keys(lines[0]) : (text.trim() ? [text.trim().split(/[\r\n,]/)[0].trim()] : []);
+    const hasHeader = headerKeys.some((k) => ["mac", "name", "serial"].includes(fieldForHeader(k)));
+    if (hasHeader) {
+      return lines.map((row) => {
+        const out = {};
+        Object.entries(row).forEach(([k, v]) => {
+          const key = fieldForHeader(k);
+          const value = key === "mac" ? normalizeMac(v) : String(v || "").trim();
+          if (value || !(key in out)) out[key] = value;
+        });
+        return out;
+      });
+    }
+    // No header: parseCSV consumed the first line as one, so put it back. A value
+    // that isn't a MAC could be a name or a serial number -- "ident" matches either.
+    const firstCells = [headerKeys[0]].concat(lines.map((row) => Object.values(row)[0]));
+    return firstCells
+      .map((cell) => String(cell || "").trim())
+      .filter(Boolean)
+      .map((cell) => {
+        const mac = normalizeMac(cell);
+        return MAC_RE.test(mac) ? { mac } : { ident: cell };
+      });
+  }
+
+  /** Pull the AP database from the controller. With an imported working list active
+   * only the listed APs are fetched (matched by MAC, name or serial number), so the
+   * rest of the controller's AP database stays out of this migration. */
+  async function refreshFromController() {
+    requireAos8();
+    const scope = state.listScope;
+    const before = new Set(state.aps.map((ap) => ap.mac));
+    const data = scope
+      ? await api("POST", "/api/aos8/aps", {
+          params: { session_id: state.aos8SessionId },
+          body: { only_macs: Array.from(scope.macs), only_names: Array.from(scope.names), only_serials: Array.from(scope.serials) },
+        })
+      : await api("GET", "/api/aos8/aps", { params: { session_id: state.aos8SessionId } });
+    const tracked = data.tracked || [];
+    if (scope) {
+      scope.lookedUp = true;
+      // APs listed by name or serial only show up here for the first time -- select them like the rest of the file.
+      tracked.filter(inListScope).forEach((ap) => { if (!before.has(ap.mac)) state.selected.add(ap.mac); });
+    }
+    setApList(tracked);
+    syncTopologyWarning();
+  }
+
   function updateSelectedCount() {
     document.getElementById("selectedCountPreflight").textContent = state.selected.size;
     document.getElementById("selectedCountExecute").textContent = state.selected.size;
@@ -526,12 +710,7 @@
 
   document.getElementById("btnLoadAps").addEventListener("click", async () => {
     try {
-      requireAos8();
-      const data = await api("GET", "/api/aos8/aps", { params: { session_id: state.aos8SessionId } });
-      state.aps = data.tracked || [];
-      renderApTable();
-      markStepDone("inventory", state.aps.length > 0);
-      syncTopologyWarning();
+      await refreshFromController();
     } catch (err) {
       alert(err.message);
     }
@@ -557,14 +736,71 @@
     if (!file) return;
     try {
       const text = await file.text();
-      const rows = parseCSV(text);
-      if (!rows.length) throw new Error("CSV had no data rows.");
-      const data = await api("POST", "/api/tracking/import", { body: { rows } });
-      setStatus("csvImportStatus", `Imported ${data.imported} AP(s)${data.errors.length ? `, ${data.errors.length} row(s) skipped (missing mac)` : ""}.`, data.errors.length ? "error" : "ok");
+      const rows = parseApListFile(text);
+      if (!rows.length) throw new Error("File had no AP rows.");
+      const useAsWorkingList = document.getElementById("csvImportAsWorkingList").checked;
+      // Rows with a mac go into the tracking store. Rows identified only by name or
+      // serial number can't (mac is the row key) -- as a working list they're matched
+      // against the controller's AP database instead.
+      const macRows = rows.filter((r) => r.mac);
+      const lookupRows = rows.filter((r) => !r.mac && (r.name || r.serial || r.ident));
+      const blank = rows.length - macRows.length - lookupRows.length;
+      if (!useAsWorkingList && !macRows.length) throw new Error("No row has a MAC. Rows with only a name or serial number need \"Use the file as my working list\" ticked.");
+      const data = macRows.length
+        ? await api("POST", "/api/tracking/import", { body: { rows: macRows } })
+        : { imported: 0, errors: [], macs: [] };
+      const skipped = data.errors.length + blank + (useAsWorkingList ? 0 : lookupRows.length);
+      const skippedText = skipped ? ` ${skipped} row(s) skipped.` : "";
+      if (useAsWorkingList) {
+        const entries = rows
+          .map((r) => ({
+            label: r.name || r.serial || r.ident || r.mac,
+            mac: r.mac ? normalizeMac(r.mac) : "",
+            name: lower(r.name || r.ident),
+            serial: lower(r.serial || r.ident),
+          }))
+          .filter((e) => e.label);
+        state.listScope = {
+          macs: new Set(entries.map((e) => e.mac).filter(Boolean)),
+          names: new Set(entries.map((e) => e.name).filter(Boolean)),
+          serials: new Set(entries.map((e) => e.serial).filter(Boolean)),
+          entries,
+          filename: file.name,
+          lookedUp: false,
+        };
+        state.selected.clear();
+      } else {
+        state.listScope = null;
+      }
       const tracked = await api("GET", "/api/tracking", {});
-      state.aps = tracked;
-      renderApTable();
-      markStepDone("inventory", state.aps.length > 0);
+      if (useAsWorkingList) tracked.filter(inListScope).forEach((ap) => state.selected.add(ap.mac));
+      setApList(tracked);
+      if (!useAsWorkingList) {
+        setStatus("csvImportStatus", `Imported ${data.imported} AP(s) into the full list.${skippedText}`, skipped ? "error" : "ok");
+        return;
+      }
+      // A list only says WHICH APs; the controller knows each one's name, serial and
+      // anchor controller, which conversion needs. Look them up straight away when connected.
+      let lookupNote = " Not connected to the controller, so nothing was looked up — connect, then use \"Refresh from controller\".";
+      let lookupFailed = !state.aos8SessionId;
+      if (state.aos8SessionId) {
+        setStatus("csvImportStatus", `Looking up the APs from ${file.name} on the controller…`, "");
+        try {
+          if (!document.getElementById("standaloneController").checked && !state.topology.length) await loadTopology();
+          await refreshFromController();
+          lookupNote = " Details looked up on the controller.";
+        } catch (err) {
+          lookupFailed = true;
+          lookupNote = ` Looking them up on the controller failed: ${err.message}`;
+        }
+      }
+      const missing = unresolvedListEntries().length;
+      const noDetails = listApsMissingControllerDetails().length;
+      setStatus(
+        "csvImportStatus",
+        `Working list set to ${state.aps.length} AP(s) from ${file.name}, all selected.${lookupNote}${missing ? ` ${missing} entr${missing === 1 ? "y" : "ies"} not matched.` : ""}${noDetails ? ` ${noDetails} AP(s) without controller details.` : ""}${skippedText}`,
+        skipped || missing || noDetails || lookupFailed ? "error" : "ok"
+      );
     } catch (err) {
       setStatus("csvImportStatus", `Import failed: ${err.message}`, "error");
     } finally {
@@ -594,9 +830,16 @@
     return Array.from(byPath.entries()).map(([config_path, ap_names]) => ({ config_path, ap_names }));
   }
 
+  /** Convert actions are typed on the controller's CLI over SSH; show what was
+   * typed and what the controller answered instead of a JSON blob. */
+  function formatActionResult(result) {
+    if (!result || !Array.isArray(result.commands)) return JSON.stringify(result, null, 2);
+    return `on controller ${result.controller}\n` + result.commands.map((c) => `  # ${c.command}\n${(c.output || "(accepted, no output)").split("\n").map((l) => "    " + l).join("\n")}`).join("\n");
+  }
+
   function logGroupResults(logId, label, groups) {
     (groups.groups || []).forEach((g) => {
-      appendLog(logId, `${label} @ ${g.config_path} (${g.ap_names.length} AP): ${g.error ? "ERROR " + g.error : JSON.stringify(g.result, null, 2)}`);
+      appendLog(logId, `${label} @ ${g.config_path} (${g.ap_names.length} AP${g.sent_ap_names ? ": " + g.sent_ap_names.join(", ") : ""}): ${g.error ? "ERROR " + g.error : formatActionResult(g.result)}`);
     });
   }
 
@@ -703,8 +946,40 @@
       requireAos8();
       const groups = selectedGroups();
       if (!groups.length) throw new Error("No APs selected — check some in the Inventory tab.");
-      const data = await api("POST", "/api/aos8/convert/add", { body: { session_id: state.aos8SessionId, groups } });
+      let data = await api("POST", "/api/aos8/convert/add", { body: { session_id: state.aos8SessionId, groups } });
+      // A controller with a job still Active converts newly listed APs right away,
+      // so the proxy agent refuses to stage there until you say so explicitly.
+      const blocked = (data.groups || []).filter((g) => (g.error || "").startsWith("ACTIVE_JOB"));
+      if (blocked.length) {
+        logGroupResults("preflightLog", "Add", { groups: (data.groups || []).filter((g) => !blocked.includes(g)) });
+        const count = blocked.reduce((n, g) => n + g.ap_names.length, 0);
+        const go = confirm(
+          `${blocked.length} controller(s) already have a conversion job ACTIVE:\n${blocked.map((g) => "  " + (g.controller || g.config_path)).join("\n")}\n\n` +
+          `Adding ${count} AP(s) to those lists will most likely start converting them IMMEDIATELY — rebooting them into AOS10 — without the Execute step.\n\n` +
+          `OK = add them anyway and let them convert now.\nCancel = don't add (use "Clear pending job" in Step 4 first for a controlled run).`
+        );
+        if (!go) {
+          appendLog("preflightLog", `Not staged on ${blocked.length} controller(s) with an Active job (${count} AP). Nothing was sent to them.`);
+          return;
+        }
+        data = await api("POST", "/api/aos8/convert/add", {
+          body: { session_id: state.aos8SessionId, allow_active_job: true, groups: blocked.map((g) => ({ config_path: g.config_path, ap_names: g.ap_names })) },
+        });
+      }
       logGroupResults("preflightLog", "Add", data);
+    } catch (err) {
+      appendLog("preflightLog", `ERROR: ${err.message}`);
+    }
+  });
+
+  document.getElementById("btnConvertDelete").addEventListener("click", async () => {
+    try {
+      requireAos8();
+      const groups = selectedGroups();
+      if (!groups.length) throw new Error("No APs selected — check some in the Inventory tab.");
+      if (!confirm(`Remove ${state.selected.size} selected AP(s) from their controllers' conversion lists? Other APs on those lists are left alone.`)) return;
+      const data = await api("POST", "/api/aos8/convert/delete", { body: { session_id: state.aos8SessionId, groups } });
+      logGroupResults("preflightLog", "Remove from list", data);
     } catch (err) {
       appendLog("preflightLog", `ERROR: ${err.message}`);
     }
@@ -731,16 +1006,35 @@
         const data = await api("GET", "/api/aos8/convert/status", {
           params: { session_id: state.aos8SessionId, config_path },
         });
-        appendLog("preflightLog", `Status @ ${config_path}: ${JSON.stringify(data)}`);
+        appendLog("preflightLog", `Status @ ${config_path}${data.controller ? " (controller " + data.controller + ")" : ""}: ${data.cli_output !== undefined ? "\n" + (data.cli_output || "(no output)") : JSON.stringify(data)}`);
+        if (Array.isArray(data.listed)) {
+          // "specific-aps" converts everything on the controller's own list, which
+          // outlives this tool's sessions -- call out anything on it you didn't pick.
+          const mine = new Set(state.aps.filter((ap) => state.selected.has(ap.mac) && (ap.md_config_path || "/md") === config_path).map((ap) => (ap.name || "").trim()));
+          const extra = data.listed.filter((n) => !mine.has(n));
+          const missing = Array.from(mine).filter((n) => n && !data.listed.includes(n));
+          appendLog("preflightLog", extra.length || missing.length || data.active
+            ? `CHECK @ ${config_path}: ${data.active ? "a conversion job is already ACTIVE on this controller. " : ""}${extra.length ? `${extra.length} AP(s) on the controller's conversion list are NOT in your selection and would be converted too: ${extra.join(", ")}. ` : ""}${missing.length ? `${missing.length} selected AP(s) are not on the list yet: ${missing.join(", ")}. ` : ""}Execute will refuse until the list matches your selection — use "Clear pending job" in Step 4, then stage again.`
+            : `CHECK @ ${config_path}: the controller's conversion list matches your selection exactly (${data.listed.length} AP).`);
+        }
       }
     } catch (err) {
       appendLog("preflightLog", `ERROR: ${err.message}`);
     }
   });
 
+  // HPE's documented cloud source for AOS10 AP images (Migrating controller managed
+  // APs to AOS 10): `... server http common.cloud.hpe.com path ccssvc/ccs-system-firmware-registry/IAP <image>`
+  const HPE_CLOUD_FIRMWARE = { host: "common.cloud.hpe.com", path: "ccssvc/ccs-system-firmware-registry/IAP" };
+
   function firmwareParams() {
+    const type = document.getElementById("fwServerType").value;
+    if (type === "activate") return { server_type: "activate" };
+    if (type === "hpe-cloud") {
+      return { server_type: "http", ...HPE_CLOUD_FIRMWARE, filename: document.getElementById("fwFilename").value.trim() };
+    }
     return {
-      server_type: document.getElementById("fwServerType").value,
+      server_type: type,
       host: document.getElementById("fwHost").value.trim(),
       port: document.getElementById("fwPort").value ? Number(document.getElementById("fwPort").value) : undefined,
       path: document.getElementById("fwPath").value.trim(),
@@ -749,6 +1043,26 @@
       password: document.getElementById("fwPassword").value,
     };
   }
+
+  /** Grey out the fields the chosen delivery method doesn't use, so "Activate"
+   * visibly needs nothing and "HPE cloud" visibly needs only the image filename. */
+  function syncFirmwareFields() {
+    const type = document.getElementById("fwServerType").value;
+    const isActivate = type === "activate";
+    const isCloud = type === "hpe-cloud";
+    const noServer = isActivate || isCloud || type === "local-flash";
+    ["fwHost", "fwPort", "fwPath", "fwUsername", "fwPassword"].forEach((id) => {
+      document.getElementById(id).disabled = noServer;
+    });
+    const filename = document.getElementById("fwFilename");
+    filename.disabled = isActivate;
+    filename.required = !isActivate;
+    document.getElementById("fwFilenameRequired").hidden = isActivate;
+    document.getElementById("fwHostRequired").hidden = noServer;
+    document.getElementById("fwActivateNote").hidden = !isActivate;
+    document.getElementById("fwHpeCloudNote").hidden = !isCloud;
+  }
+  document.getElementById("fwServerType").addEventListener("change", syncFirmwareFields);
 
   document.getElementById("btnFirmwareCheck").addEventListener("click", async () => {
     const fw = firmwareParams();
@@ -834,7 +1148,14 @@
           });
         } else {
           const tr = document.createElement("tr");
-          tr.innerHTML = `<td>${config_path}</td><td>${JSON.stringify(data)}</td>`;
+          tr.innerHTML = `<td>${config_path}</td><td></td>`;
+          if (data && data.cli_output !== undefined) {
+            const pre = document.createElement("pre");
+            pre.textContent = data.cli_output || "(no output)";
+            tr.lastChild.appendChild(pre);
+          } else {
+            tr.lastChild.textContent = JSON.stringify(data);
+          }
           tbody.appendChild(tr);
           rowCount++;
         }
@@ -883,6 +1204,7 @@
       requireAos8();
       const groups = selectedGroups();
       const firmware = firmwareParams();
+      if (firmware.server_type !== "activate" && !firmware.filename) throw new Error("Enter the image filename in Step 3e (Firmware source), or choose Activate there.");
       const data = await api("POST", "/api/aos8/convert/execute", { body: { session_id: state.aos8SessionId, groups, firmware } });
       logGroupResults("convertLog", "Execute", data);
       startExecutePolling();
@@ -1287,6 +1609,7 @@
   restoreSession();
   restoreFields();
   syncCentralRegionFromUrl();
+  syncFirmwareFields();
   wirePersistedFields();
   armTrackingAutoRefresh(); // in case a saved auto-refresh interval was just restored
   pollDebugLog();

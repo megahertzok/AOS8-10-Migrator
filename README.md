@@ -33,6 +33,9 @@ pre-flight validation, batch conversion, post-migration verification, scoped rol
 **Requires Python 3.10 or newer** (needed for current, security-patched versions of
 Pillow and requests — the launcher scripts check this and tell you clearly if your
 `python3`/`python` is too old, rather than failing partway through a cryptic pip error).
+On Windows use **Python 3.10–3.13**: `start_proxy_agent.bat` looks for one of those
+through the `py` launcher (so it doesn't need to be on PATH) and skips newer installs,
+whose pinned packages would have to be compiled from source.
 
 1. Get it onto the machine that has network access to your controller/APs: the
    Connect step (step 1 in the GUI) has a **Download proxy agent (.zip)** link — it
@@ -169,7 +172,7 @@ to be undone, tracking is available any time.
 | 1 | Connect | Logs into AOS8, Central, and (optionally) sets AP SSH creds for rollback | `POST /v1/api/login`, Central OAuth2 |
 | 2 | AP inventory | Loads topology, then builds the AP database — live or from a CSV | `show switches`, `show ap database long` |
 | 3 | Pre-flight checks | Stages APs, pre-validates licensing/group, tests the firmware source | `ap convert add`, `ap convert pre-validate` |
-| 4 | Execute conversion | Reboots the selected APs into AOS10 | `ap convert active ... server/local-flash ...` |
+| 4 | Execute conversion | Reboots the selected APs into AOS10 | `ap convert active ... server/local-flash/activate ...` |
 | 5 | Verify in Central | Confirms online status, name, and site match | Central device inventory |
 | 6 | Assign to site | Places a converted-but-unassigned AP into its target site | `POST /central/v2/sites/associate` |
 | &mdash; | Rollback *(optional)* | Cancels in-flight jobs, or SSHes to already-converted APs and reverts them | `ap convert cancel` / `convert-aos-ap cap <controller>` |
@@ -263,6 +266,32 @@ Before executing a conversion, the Convert & Rollback tab surfaces:
   results the response contains and shows each item's full raw content; if no array
   is found at all, it falls back to a note pointing at the raw JSON in the log below
   (now pretty-printed, not a single-line blob).
+- **Convert commands are typed over SSH, not sent through REST** — `ap convert` is an
+  exec-mode CLI command and a real Mobility Master answers "Invalid object" to the
+  `ap_convert_*` REST objects. The proxy agent therefore opens an SSH session (TCP 22)
+  from its own machine to each AP's anchor controller, logs in with the same account
+  you connected with (held in memory only), and types `ap convert add ap-name ...`,
+  `ap convert pre-validate specific-aps`, `ap convert active specific-aps ...`,
+  `ap convert cancel` / `clear-all`, and `show ap convert-status`. The log shows each
+  command and the controller's answer. That account must be able to SSH to the
+  managed devices and land in enable mode. `convert_transport` in
+  `proxy-agent/endpoints.yaml` switches back to REST.
+- **Execute only runs when the controller's list is exactly your selection** —
+  `ap convert active specific-aps` converts *every AP on the controller's own
+  conversion list*, and that list (and an "Active" job) persists on the controller
+  indefinitely, including names someone staged long ago. Before executing, the proxy
+  reads `show ap convert-status` on each controller and refuses if the list holds any
+  AP you didn't select, is missing one you did, or a job is already Active.
+  "Clear pending job" runs `ap convert cancel` then `ap convert clear-all`; the status
+  button in Step 3 reports the same comparison.
+- **Firmware source without hosting an image** — two delivery methods avoid running
+  your own server: **HPE cloud** sends HPE's documented
+  `server http common.cloud.hpe.com path ccssvc/ccs-system-firmware-registry/IAP <image>`
+  form (you still type the image filename), and **Activate** sends
+  `ap convert active specific-aps activate` with no image details at all. HPE's
+  migration guide describes `activate` as available but not currently recommended, so
+  try it on a single AP first. The REST field used for it (`"activate": true`) is
+  UNVERIFIED, like the rest of the `ap convert` payloads.
 - **Firmware source reachability** — pick a delivery method (local-flash, or a
   tftp/ftp/http/https/scp server) and click "Test firmware source." This confirms the
   server/flash is *reachable*, not that the exact image file is present — AOS8 has no
@@ -384,12 +413,31 @@ correct per-AP action for each one:
 
 Every data table (AP Inventory, Tracking, unassigned-APs list on Site Assignment) has
 an **Export CSV** button producing a real file download with the same columns as the
-tracking store. AP Inventory also has **Import CSV**, which seeds/merges the tracking
-store from a hand-edited or externally-exported CSV — useful for planning a migration
-offline, entirely before connecting to a controller. Expected columns: `mac` (required
-— the row key), plus any of `name`, `ap_group`, `state`, `notes`, `md_ip`, `md_name`,
-`md_config_path`, `serial`, `central_site_id`, `ap_ip` (all optional; unknown extra
-columns are ignored, so you can keep your own notes columns in the same file). CSV
+tracking store. AP Inventory also has **Import CSV**, which takes a hand-edited or
+externally-exported list of APs. By default the file becomes your **working list**:
+the inventory shows and selects only the APs in the file, every other tracked AP is
+hidden and dropped from the selection, and **Refresh from controller** only pulls
+details for the listed APs (the rest of the controller's AP database is left out of
+the tracking store). "Show all tracked APs" goes back to the full list. Untick "Use
+the file as my working list" to merge the file into the full list instead — useful
+for planning a migration offline, before connecting to a controller.
+
+Identify each AP with a `mac`, `name` or `serial` column — headings such as "AP Name",
+"Serial Number" or "MAC Address" are recognised. Optional extra columns: `ap_group`,
+`state`, `notes`, `md_ip`, `md_name`, `md_config_path`, `central_site_id`, `ap_ip`;
+anything else is ignored, so you can keep your own notes columns in the same file. A
+plain file with no header and one MAC, AP name or serial number per line also works.
+MACs can be written `aa:bb:cc:dd:ee:ff`, `AA-BB-CC-DD-EE-FF`, `aabb.ccdd.eeff` or
+`AABBCCDDEEFF`.
+
+When an AOS8 session is connected, importing a working list immediately loads the
+topology (unless "standalone controller" is ticked) and looks the listed APs up in the
+controller's AP database, filling in each one's name, serial, MAC and anchor
+controller. Entries the controller doesn't know are named in the banner. Rows given
+only by name or serial are skipped in merge mode, since `mac` is the tracking store's
+row key. The `ap convert` calls send each AP's **name** to the controller (the CLI
+form is `ap convert add ap-name <name>`), looked up from the tracking store by MAC.
+CSV
 parsing/writing is hand-rolled in `docs/assets/app.js` (RFC4180-ish, handles quoted
 fields with embedded commas) — no external library, so the page stays dependency-free
 and works offline once loaded.

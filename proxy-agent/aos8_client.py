@@ -17,6 +17,12 @@ class AOS8Error(Exception):
 class AOS8Client:
     def __init__(self, host, port=4343, verify_tls=False, timeout=15):
         self.base_url = f"https://{host}:{port}"
+        # Kept in this process's memory only (never written to disk), so the convert
+        # actions can open an SSH session to the AP's anchor controller with the same
+        # account -- see controller_cli.py for why those can't go through REST.
+        self.host = host
+        self.username = None
+        self.password = None
         self.verify_tls = verify_tls
         self.timeout = timeout
         self.session = requests.Session()
@@ -40,6 +46,7 @@ class AOS8Client:
         self.uidaruba = result.get("UIDARUBA")
         if not self.uidaruba:
             raise AOS8Error("AOS8 login succeeded but no UIDARUBA token was returned")
+        self.username, self.password = username, password
         return self.uidaruba
 
     def logout(self):

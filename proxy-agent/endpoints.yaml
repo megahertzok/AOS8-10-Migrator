@@ -76,6 +76,15 @@ aos8:
   # Must be POSTed with config_path set to the AP's *anchor MD's* hierarchy node (the
   # "Location" field from `show switches`), not "/mm" -- these are live, device-local
   # actions, unlike the network-wide show-commands above.
+  #
+  # CONFIRMED against a real Mobility Master: these REST objects do not exist (the
+  # controller answers "Invalid object"), because `ap convert` is an exec-mode CLI
+  # command, not a configuration object. So by default the proxy agent opens an SSH
+  # session to each AP's anchor controller, with the same login you connected with,
+  # and types the documented commands there (see controller_cli.py). Set
+  # convert_transport to "rest" to go back to POSTing the objects below.
+  convert_transport: "ssh"
+  controller_ssh_port: 22
   ap_convert_add: "/v1/configuration/object/ap_convert_add"
   ap_convert_prevalidate: "/v1/configuration/object/ap_convert_prevalidate"
   ap_convert_active: "/v1/configuration/object/ap_convert_active"

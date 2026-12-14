@@ -11,6 +11,7 @@ proxy_agent:
                           # can also be toggled live from the GUI's Debug console
   tray_icon: true         # false skips the system tray icon (e.g. on a headless jump box)
   allowed_origins:
+    - https://nathanbent.github.io
     - https://megahertzok.github.io
     - http://localhost:8765
     - http://127.0.0.1:8765
